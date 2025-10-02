@@ -1,0 +1,345 @@
+/**
+ * BigQuery → スプレッドシート貼り付け
+ * tracker / sub_tracker ごとに SQL を差し替え、シートごとに分配
+ */
+
+/* ===== 設定 ===== */
+const PROJECT_ID = 'socialgood-app';
+
+// マッピング設定（共通）
+const MAPPINGS = [
+  { sourceStartCol: 1, sourceEndCol: 1, targetA1: 'B3', includeHeader: false },
+  { sourceStartCol: 2, sourceEndCol: 7, targetA1: 'I3', includeHeader: false },
+  { sourceStartCol: 10, sourceEndCol: 15, targetA1: 'AC3', includeHeader: false },
+];
+
+// BigQueryタイムアウト / 書き込みチャンク
+const BQ_TIMEOUT_MS = 60000;
+const WRITE_CHUNK_ROWS = 5000;
+
+/* ===== SQLテンプレート ===== */
+function buildSql_(tracker, subTracker) {
+  const SQL_TEMPLATE = `
+    WITH users AS (
+      SELECT user_id, adid, tracker, sub_tracker, base_date
+      FROM (
+        SELECT user_id, adid, tracker, sub_tracker, base_date
+        FROM (
+          SELECT user_id, adid, tracker, sub_tracker,
+                 DATE(adjusts.created_at) AS base_date,
+                 ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY adjusts.created_at ASC) AS rn
+          FROM (
+            SELECT \`metabase.adjusts\`.id, adid,
+                   COALESCE(tracker,'NULL') AS tracker,
+                   COALESCE(sub_tracker,'NULL') AS sub_tracker,
+                   \`metabase.adjusts\`.created_at
+            FROM \`metabase.adjusts\`
+            WHERE event_name='install'
+              AND \`metabase.adjusts\`.tracker="__TRACKER__"
+              AND \`metabase.adjusts\`.sub_tracker="__SUB_TRACKER__"
+          ) adjusts
+          LEFT JOIN \`sg_rds_prod.adjust_and_users\`
+                 ON \`sg_rds_prod.adjust_and_users\`.adjust_id=adjusts.id
+        )
+        WHERE rn=1
+      )
+    ),
+dl_tracker_summary AS (
+  SELECT
+    base_date,
+    tracker,
+    sub_tracker,
+    COUNT(DISTINCT adid) AS dl_counts
+  FROM users
+  GROUP BY 1, 2, 3
+),
+dl_summary AS (
+  SELECT
+    base_date,
+    COUNT(DISTINCT adid) AS dl_counts
+  FROM users
+  GROUP BY 1
+),
+user_first_cv AS (
+  SELECT
+    user_id,
+    MIN(base_date) AS base_date
+  FROM \`metabase.monetized_users_and_revenues\`
+  WHERE category IN ("shopping","membership","activities","verification","spin")
+    AND payment = "paid"
+  GROUP BY 1
+),
+cv_tracker_summary AS (
+  SELECT
+    users.base_date,
+    tracker,
+    sub_tracker,
+    COUNT(DISTINCT adid) AS cv_counts
+  FROM users
+  JOIN user_first_cv ON users.user_id = user_first_cv.user_id
+  GROUP BY 1, 2, 3
+),
+shopping_cv_summary AS (
+  SELECT
+    users.base_date,
+    COUNT(DISTINCT adid) AS cv_counts
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "shopping"
+  GROUP BY 1
+),
+membership_cv_summary AS (
+  SELECT
+    users.base_date,
+    COUNT(DISTINCT adid) AS cv_counts
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "membership"
+  GROUP BY 1
+),
+activities_cv_summary AS (
+  SELECT
+    users.base_date,
+    COUNT(DISTINCT adid) AS cv_counts
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "activities"
+  GROUP BY 1
+),
+verification_cv_summary AS (
+  SELECT
+    users.base_date,
+    COUNT(DISTINCT adid) AS cv_counts
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "verification"
+  GROUP BY 1
+),
+spin_cv_summary AS (
+  SELECT
+    users.base_date,
+    COUNT(DISTINCT adid) AS cv_counts
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "spin" AND payment = "paid"
+  GROUP BY 1
+),
+cv_summary AS (
+  SELECT
+    users.base_date,
+    COUNT(DISTINCT adid) AS cv_counts
+  FROM users
+  JOIN user_first_cv ON users.user_id = user_first_cv.user_id
+  GROUP BY 1
+),
+ad_campaigns AS (
+  SELECT
+    channel,
+    COALESCE(sub_channel, 'NULL') AS sub_channel,
+    COALESCE(os, 'NULL') AS os,
+    start_date,
+    IFNULL(end_date, CURRENT_DATE) AS end_date,
+    model,
+    unit_price
+  FROM \`metabase.ad_campaigns\`
+  WHERE \`metabase.ad_campaigns\`.channel = "Adaction_SA10"
+    AND \`metabase.ad_campaigns\`.sub_channel = "60379"
+),
+ad_campaign_cpi_cpa_summary AS (
+  WITH event_counts_by_unit_price AS (
+    SELECT
+      users.base_date AS base_date,
+      ad_campaigns.unit_price AS unit_price,
+      COUNT(\`metabase.adjusts\`.event_name) AS event_count
+    FROM \`metabase.adjusts\`
+    JOIN users ON users.adid = \`metabase.adjusts\`.adid
+    JOIN ad_campaigns ON ad_campaigns.channel = \`metabase.adjusts\`.tracker AND ad_campaigns.sub_channel = \`metabase.adjusts\`.sub_tracker AND ad_campaigns.model = \`metabase.adjusts\`.event_name
+    WHERE DATE(\`metabase.adjusts\`.created_at) <= DATE_ADD(DATE(users.base_date), INTERVAL 30 DAY)
+    GROUP BY users.base_date, ad_campaigns.unit_price
+  )
+  SELECT
+    event_counts_by_unit_price.base_date AS base_date,
+    SUM(COALESCE(SAFE_CAST(event_counts_by_unit_price.unit_price AS NUMERIC), 0) * CAST(event_counts_by_unit_price.event_count AS NUMERIC)) AS cost
+  FROM event_counts_by_unit_price
+  GROUP BY event_counts_by_unit_price.base_date
+),
+ad_cost_summary AS (
+  SELECT base_date, SUM(cost) AS cost
+  FROM ad_campaign_cpi_cpa_summary
+  GROUP BY 1
+),
+cpi_summary AS (
+  SELECT
+    ad_cost.base_date,
+    SAFE_DIVIDE(cost, dl_counts) AS cpi
+  FROM (SELECT base_date, cost FROM ad_cost_summary) AS ad_cost
+  LEFT JOIN (SELECT base_date, dl_counts FROM dl_summary) AS dl ON ad_cost.base_date = dl.base_date
+),
+shopping_revenue_summary AS (
+  SELECT
+    users.base_date,
+    ROUND(SUM(revenue)) AS revenue
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "shopping"
+  GROUP BY 1
+),
+membership_revenue_summary AS (
+  SELECT
+    users.base_date,
+    ROUND(SUM(revenue)) AS revenue
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "membership"
+  GROUP BY 1
+),
+activities_revenue_summary AS (
+  SELECT
+    users.base_date,
+    ROUND(SUM(revenue)) AS revenue
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "activities"
+  GROUP BY 1
+),
+verification_revenue_summary AS (
+  SELECT
+    users.base_date,
+    ROUND(SUM(revenue)) AS revenue
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "verification"
+  GROUP BY 1
+),
+spin_revenue_summary AS (
+  SELECT
+    users.base_date,
+    ROUND(SUM(revenue)) AS revenue
+  FROM users
+  JOIN \`metabase.monetized_users_and_revenues\` monetized_users_and_revenues ON users.user_id = monetized_users_and_revenues.user_id
+  WHERE category = "spin" AND payment = "paid"
+  GROUP BY 1
+)
+SELECT
+  dl_summary.base_date AS DL_Date,
+  cv_summary.cv_counts AS CV_Monetize,
+  shopping_cv_summary.cv_counts AS CV_Shopping,
+  membership_cv_summary.cv_counts AS CV_Membership,
+  activities_cv_summary.cv_counts AS CV_Activities,
+  verification_cv_summary.cv_counts AS CV_Verification,
+  spin_cv_summary.cv_counts AS CV_Spin,
+  dl_summary.dl_counts AS DL,
+  ad_cost_summary.cost AS Ad_spend,
+  IFNULL(shopping_revenue_summary.revenue, 0)
+    + IFNULL(membership_revenue_summary.revenue, 0)
+    + IFNULL(activities_revenue_summary.revenue, 0)
+    + IFNULL(verification_revenue_summary.revenue, 0)
+    + IFNULL(spin_revenue_summary.revenue, 0) AS Revenue_Monetize,
+  shopping_revenue_summary.revenue AS Revenue_Shopping,
+  membership_revenue_summary.revenue AS Revenue_Membership,
+  activities_revenue_summary.revenue AS Revenue_Activities,
+  verification_revenue_summary.revenue AS Revenue_Verification,
+  spin_revenue_summary.revenue AS Revenue_Spin
+FROM dl_summary
+LEFT JOIN cv_summary ON dl_summary.base_date = cv_summary.base_date
+LEFT JOIN shopping_cv_summary ON dl_summary.base_date = shopping_cv_summary.base_date
+LEFT JOIN membership_cv_summary ON dl_summary.base_date = membership_cv_summary.base_date
+LEFT JOIN activities_cv_summary ON dl_summary.base_date = activities_cv_summary.base_date
+LEFT JOIN verification_cv_summary ON dl_summary.base_date = verification_cv_summary.base_date
+LEFT JOIN spin_cv_summary ON dl_summary.base_date = spin_cv_summary.base_date
+LEFT JOIN ad_cost_summary ON dl_summary.base_date = ad_cost_summary.base_date
+LEFT JOIN shopping_revenue_summary ON dl_summary.base_date = shopping_revenue_summary.base_date
+LEFT JOIN membership_revenue_summary ON dl_summary.base_date = membership_revenue_summary.base_date
+LEFT JOIN activities_revenue_summary ON dl_summary.base_date = activities_revenue_summary.base_date
+LEFT JOIN verification_revenue_summary ON dl_summary.base_date = verification_revenue_summary.base_date
+LEFT JOIN spin_revenue_summary ON dl_summary.base_date = spin_revenue_summary.base_date
+ORDER BY 1 ASC
+`;
+  return SQL_TEMPLATE
+    .replaceAll('__TRACKER__', tracker)
+    .replaceAll('__SUB_TRACKER__', subTracker);
+}
+
+/* ===== 共通関数 ===== */
+function runQuery_(sql, projectId, timeoutMs) {
+  const req = { query: sql, useLegacySql: false, timeoutMs };
+  const res = BigQuery.Jobs.query(req, projectId);
+  if (!res.jobComplete) throw new Error(`BigQuery job did not complete within ${timeoutMs} ms.`);
+  return res;
+}
+
+function writeBlock_(sheet, startRow, startCol, values2d) {
+  if (!values2d.length) return;
+  sheet.getRange(startRow, startCol, values2d.length, values2d[0].length).setValues(values2d);
+}
+
+function writeResultWithMappings_(result, sheet) {
+  const schemaFields = result.schema?.fields || [];
+  const rows = result.rows || [];
+  const totalRows = rows.length;
+
+  for (const map of MAPPINGS) {
+    const { sourceStartCol, sourceEndCol, targetA1, includeHeader } = map;
+
+    // 既存値をクリア
+    const tgt = sheet.getRange(targetA1);
+    const maxCols = sourceEndCol - sourceStartCol + 1;
+    sheet.getRange(tgt.getRow(), tgt.getColumn(), 800, maxCols).clearContent();
+
+    // ヘッダー
+    const header = includeHeader
+      ? schemaFields.slice(sourceStartCol - 1, sourceEndCol).map(f => f.name)
+      : null;
+    let writtenRows = 0;
+    const startCell = sheet.getRange(targetA1);
+
+    if (header) {
+      sheet.getRange(startCell.getRow(), startCell.getColumn(), 1, header.length).setValues([header]);
+      writtenRows++;
+    }
+
+    // データ
+    if (totalRows > 0) {
+      let buffer = [];
+      for (let r = 0; r < totalRows; r++) {
+        const cols = rows[r].f.map(c => c.v);
+        const slice = cols.slice(sourceStartCol - 1, sourceEndCol);
+        buffer.push(slice);
+
+        if (buffer.length >= WRITE_CHUNK_ROWS) {
+          writeBlock_(sheet, startCell.getRow() + writtenRows, startCell.getColumn(), buffer);
+          writtenRows += buffer.length;
+          buffer = [];
+        }
+      }
+      if (buffer.length > 0) {
+        writeBlock_(sheet, startCell.getRow() + writtenRows, startCell.getColumn(), buffer);
+      }
+    }
+  }
+}
+
+/* ===== メイン処理 ===== */
+function runOne_(tracker, subTracker, sheetName) {
+  const sql = buildSql_(tracker, subTracker);
+  const result = runQuery_(sql, PROJECT_ID, BQ_TIMEOUT_MS);
+  const sheet = SpreadsheetApp.getActive().getSheetByName(sheetName);
+  if (!sheet) throw new Error(`シート "${sheetName}" が見つかりません`);
+  writeResultWithMappings_(result, sheet);
+}
+
+function runDaily() {
+  DriveApp.getRootFolder(); // スコープ要求
+
+  // tracker / sub_tracker / sheet を列挙
+  const jobs = [
+    { tracker: 'Adaction_SA10', sub: '60379', sheet: 'AdactionSA10_60379' },
+    { tracker: 'Adaction_SA10', sub: '60378', sheet: 'AdactionSA10_60378' },
+    // 他にも追加可能
+    // { tracker: 'Adaction_SA20', sub: '70001', sheet: 'AdactionSA20_70001' },
+  ];
+
+  for (const job of jobs) {
+    runOne_(job.tracker, job.sub, job.sheet);
+  }
+}
